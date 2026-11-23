@@ -2838,15 +2838,41 @@ def _set_outline_level(paragraph, level: int):
     pPr.append(_make_element("w:outlineLvl", val=str(level - 1)))
 
 
-def _add_heading(doc, text: str, level: int, sc: "StyleConfig"):
+_HEADING_LINK_RE = re.compile(r"\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]+\)")
+
+
+def _add_heading(
+    doc,
+    text: str,
+    level: int,
+    sc: "StyleConfig",
+    anchors=None,
+    base_dir=None,
+    allow_remote_images=False,
+    link_ctx=None,
+):
     """Add a heading using the generated ``Heading N`` paragraph style.
 
     The style carries font/size/color/bold/italic/spacing and the outline level.
     No direct run formatting is stamped — this is the key difference from the old
     direct-formatting approach.
+
+    A heading that contains link syntax (``[text](target)`` or ``[[wiki]]``) is
+    rendered through :func:`add_formatted_text` so the links become hyperlinks.
+    Other headings stay a single plain run, exactly as before.
     """
     p = doc.add_paragraph(style=f"Heading {level}")
-    p.add_run(text)
+    if _HEADING_LINK_RE.search(text):
+        add_formatted_text(
+            p,
+            text,
+            anchors,
+            base_dir=base_dir,
+            allow_remote_images=allow_remote_images,
+            link_ctx=link_ctx,
+        )
+    else:
+        p.add_run(text)
     return p
 
 
@@ -2964,7 +2990,16 @@ def build_docx(
     for block in blocks:
         if block["type"] in ("h1", "h2", "h3", "h4", "h5", "h6"):
             level = int(block["type"][1])
-            h = _add_heading(doc, block["text"], level, sc)
+            h = _add_heading(
+                doc,
+                block["text"],
+                level,
+                sc,
+                anchors,
+                base_dir=base_dir,
+                allow_remote_images=allow_remote_images,
+                link_ctx=link_ctx,
+            )
             if block.get("_bookmark"):
                 _add_bookmark(h, block["_bookmark"])
 
