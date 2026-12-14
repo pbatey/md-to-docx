@@ -58,6 +58,9 @@ def test_help_lists_option(monkeypatch, capsys):
     assert code == 0
     assert "--comments" in out
     assert "ignore" in out and "note" in out
+    # Both comment syntaxes are shown literally (argparse %-escaping).
+    assert "<!-- -->" in out
+    assert "%% %%" in " ".join(out.split())
 
 
 @pytest.mark.parametrize(

@@ -29,7 +29,8 @@ _pad = st.sampled_from(["", " ", "\t", "  "])
 
 
 def _expected(raw: str) -> bool:
-    s = raw.strip()
+    # Only ASCII whitespace is trimmed, as CommonMark does for destinations.
+    s = raw.strip(" \t\n\r\f\v")
     if s.startswith("<"):
         end = s.find(">")
         if end == -1:
@@ -73,3 +74,12 @@ def test_examples():
     assert parse_link_target("a.txt") is None
     assert parse_link_target("a.MD#h").path == "a.MD"
     assert parse_link_target("<my note.markdown>").path == "my note.markdown"
+
+
+def test_unicode_whitespace_is_not_trimmed():
+    # Feature: sibling-markdown-links, Property 1: Sibling classification
+    # U+0085 and U+00A0 are Unicode whitespace but not CommonMark whitespace,
+    # so trimming them must not turn a relative target into an absolute one.
+    assert parse_link_target("\x85/0.md").path == "\x85/0.md"
+    assert parse_link_target("\xa0/0.md").path == "\xa0/0.md"
+    assert parse_link_target(" \t0.md\n").path == "0.md"

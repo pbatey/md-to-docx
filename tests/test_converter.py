@@ -1420,3 +1420,157 @@ def test_emphasis_on_styled_paragraph(tmp_path):
     italic_runs = [r for r in _all_runs(doc) if r.text == "italic"]
     assert bold_runs and bold_runs[0].bold
     assert italic_runs and italic_runs[0].italic
+
+
+# --------------------------------------------------------------------------- #
+# List continuation paragraphs and task-item markers
+# --------------------------------------------------------------------------- #
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _num_id(p):
+    el = p._p.find(f"{_W}pPr/{_W}numPr/{_W}numId")
+    return None if el is None else el.get(f"{_W}val")
+
+
+def _left_indent_twips(p):
+    ind = p._p.find(f"{_W}pPr/{_W}ind")
+    return None if ind is None else int(ind.get(f"{_W}left"))
+
+
+def _para(doc, needle):
+    return next(p for p in doc.paragraphs if needle in p.text)
+
+
+_STEPS_WITH_IMAGE = (
+    "1. Open the menu.\n\n   ![The menu](menu.png)\n\n2. Pick an item.\n3. Click Add.\n"
+)
+
+
+def test_parse_numbered_list_continues_past_indented_image():
+    blocks = parse_markdown(_STEPS_WITH_IMAGE)
+    assert [b["type"] for b in blocks] == ["numbered_list"]
+    items = blocks[0]["items"]
+    assert [it["text"] for it in items] == [
+        "Open the menu.",
+        "Pick an item.",
+        "Click Add.",
+    ]
+    assert items[0]["paragraphs"] == [
+        {"text": "![The menu](menu.png)", "after_children": 0}
+    ]
+    assert "paragraphs" not in items[1]
+
+
+def test_parse_bullet_keeps_indented_image_and_text_in_list():
+    md = (
+        "- First rule.\n"
+        "\n"
+        "  ![Shot](shot.png)\n"
+        "\n"
+        "  A note about the first rule.\n"
+        "- Second rule.\n"
+        "- Third rule.\n"
+    )
+    blocks = parse_markdown(md)
+    assert [b["type"] for b in blocks] == ["list"]
+    items = blocks[0]["items"]
+    assert [it["text"] for it in items] == [
+        "First rule.",
+        "Second rule.",
+        "Third rule.",
+    ]
+    assert [p["text"] for p in items[0]["paragraphs"]] == [
+        "![Shot](shot.png)",
+        "A note about the first rule.",
+    ]
+
+
+def test_parse_continuation_paragraph_soft_wrap_joins():
+    md = "- Item.\n\n  First line of note\n  second line of note\n- Next.\n"
+    items = parse_markdown(md)[0]["items"]
+    assert items[0]["paragraphs"][0]["text"] == "First line of note second line of note"
+    assert items[1]["text"] == "Next."
+
+
+def test_parse_continuation_paragraph_after_children_is_ordered():
+    md = "1. Step.\n   - detail a\n   - detail b\n\n   Note after details.\n2. Next.\n"
+    items = parse_markdown(md)[0]["items"]
+    assert [c["text"] for c in items[0]["children"]] == ["detail a", "detail b"]
+    assert items[0]["paragraphs"] == [
+        {"text": "Note after details.", "after_children": 2}
+    ]
+
+
+def test_parse_continuation_paragraph_attaches_to_nested_item():
+    md = "- Top.\n  - Nested.\n\n    Under nested.\n- Next top.\n"
+    items = parse_markdown(md)[0]["items"]
+    nested = items[0]["children"][0]
+    assert nested["paragraphs"][0]["text"] == "Under nested."
+    assert "paragraphs" not in items[0]
+
+
+def test_parse_unindented_line_after_blank_still_ends_list():
+    blocks = parse_markdown("1. Step.\n\nA normal paragraph.\n\n1. New list.\n")
+    assert [b["type"] for b in blocks] == [
+        "numbered_list",
+        "paragraph",
+        "numbered_list",
+    ]
+    assert "paragraphs" not in blocks[0]["items"][0]
+
+
+def test_render_numbering_continues_past_indented_image(tmp_path):
+    doc = _render_para(
+        _STEPS_WITH_IMAGE.replace("![The menu](menu.png)", "Menu shot"), tmp_path
+    )
+    first = _para(doc, "Open the menu.")
+    cont = _para(doc, "Menu shot")
+    second = _para(doc, "Pick an item.")
+    third = _para(doc, "Click Add.")
+    # All steps share one numId, so Word numbers them 1, 2, 3.
+    assert _num_id(first) is not None
+    assert _num_id(first) == _num_id(second) == _num_id(third)
+    # The continuation paragraph is unnumbered and indented to the item text.
+    assert _num_id(cont) is None
+    from md_to_docx.md_to_docx import DEFAULT_STYLE
+
+    ordered_left = round(DEFAULT_STYLE["lists"]["ordered"]["indent_in"] * 1440)
+    assert _left_indent_twips(cont) == ordered_left
+    order = [p.text for p in doc.paragraphs]
+    assert (
+        order.index("Open the menu.")
+        < order.index("Menu shot")
+        < order.index("Pick an item.")
+    )
+
+
+def test_render_continuation_paragraph_follows_children(tmp_path):
+    md = "1. Step.\n   - detail\n\n   Note after details.\n2. Next.\n"
+    doc = _render_para(md, tmp_path)
+    order = [p.text for p in doc.paragraphs]
+    assert (
+        order.index("detail")
+        < order.index("Note after details.")
+        < order.index("Next.")
+    )
+    assert _num_id(_para(doc, "Note after details.")) is None
+
+
+def test_render_task_items_have_no_bullet_numbering(tmp_path):
+    doc = _render_para("- [ ] todo\n- [x] done\n- normal", tmp_path)
+    todo = _para(doc, "todo")
+    done = _para(doc, "done")
+    normal = _para(doc, "normal")
+    # Task items show only the checkbox glyph, not a bullet as well.
+    assert _num_id(todo) is None and _num_id(done) is None
+    assert todo.text.startswith("\u2610") and done.text.startswith("\u2611")
+    # They line up with bullet text: bullet level 0 indent with a hanging glyph.
+    ind = todo._p.find(f"{_W}pPr/{_W}ind")
+    from md_to_docx.md_to_docx import DEFAULT_STYLE
+
+    bullet_left = round(DEFAULT_STYLE["lists"]["bullet"]["indent_in"][0] * 1440)
+    assert int(ind.get(f"{_W}left")) == bullet_left
+    assert int(ind.get(f"{_W}hanging")) == 360
+    # A plain bullet in the same list is still numbered.
+    assert _num_id(normal) is not None

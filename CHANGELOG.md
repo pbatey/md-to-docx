@@ -6,7 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.4.0]
 
+### Added
+
+- Markdown comment support for both HTML comments (`<!-- ... -->`) and
+  Obsidian comments (`%% ... %%`), as block or inline comments. Comments inside
+  fenced code blocks are left alone, and an unclosed comment runs to the end of
+  the document.
+- Comments are ignored by default: they are left out of the `.docx` file, and
+  inline comments are removed from the surrounding text.
+- `--comments {ignore,note}` option. With `--comments note`, each comment is
+  rendered as a plain-text note paragraph with a left vertical bar, using the
+  new `MdComment` paragraph style (a different color and display name from the
+  blockquote style). The option applies to every file in a recursive run.
+- YAML style config keys: `comments.mode` (`ignore` or `note`; `--comments`
+  takes precedence) and a `comment` section with `bar_color`, `bar_width_pt`,
+  `bar_gap_pt`, `indent_in`, and `space_after_pt` to adjust the `MdComment`
+  style. An invalid `comments.mode` is reported as an error and no file is
+  converted.
+
+### Fixed
+- A numbered or bulleted list no longer ends at an indented image or paragraph
+  inside an item. The indented content stays with its item, indented to the
+  item's text, and numbering continues (for example 1, 2, 3 instead of
+  restarting at 1 after a screenshot).
+- Task-list items (`- [ ]`, `- [x]`) show only the checkbox, not a bullet and a
+  checkbox.
+- A relative link target that starts with Unicode whitespace such as U+0085 is
+  no longer trimmed into an absolute path. Only ASCII whitespace is trimmed, as
+  in CommonMark.
 ## [0.3.2]
 
 ### Fixed

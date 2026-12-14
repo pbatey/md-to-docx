@@ -33,7 +33,7 @@ from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Inches, Pt, RGBColor, Twips
 
 # --------------------------------------------------------------------------- #
 # Styling configuration
@@ -495,11 +495,17 @@ def percent_decode(s: str) -> str:
     return _PCT_RUN_RE.sub(_dec, s)
 
 
+_ASCII_WHITESPACE = " \t\n\r\f\v"
+
+
 def parse_link_target(raw: str) -> "SiblingTarget | None":
     """Return a SiblingTarget for a relative Markdown-file link, else None."""
     if not isinstance(raw, str):
         return None
-    s = raw.strip()
+    # Trim ASCII whitespace only, as CommonMark does for link destinations.
+    # A bare str.strip() also removes Unicode whitespace such as U+0085, which
+    # can turn a relative target like "\x85/a.md" into the absolute "/a.md".
+    s = raw.strip(_ASCII_WHITESPACE)
     if not s:
         return None
     if s.startswith("<"):
@@ -836,11 +842,23 @@ def _parse_list(lines: list, i: int):
     counts don't need to be regular, which tolerates irregular hand-authored
     indentation. ``sub_items`` is a convenience mirror of direct unordered-child
     texts, kept for backward compatibility.
+
+    An indented non-item line that follows a blank line starts a continuation
+    paragraph (for example an indented image under a numbered step). It belongs
+    to the nearest preceding item whose marker is indented less than the line,
+    so the list, and its numbering, carries on past it. Such nodes gain a
+    ``paragraphs`` key: a list of ``{"text": str, "after_children": int}``,
+    where ``after_children`` is how many of the node's children precede the
+    paragraph in the source. Nodes without continuation paragraphs have no
+    ``paragraphs`` key.
     """
-    # 1. Collect flat item tokens with their indent, marker kind, and joined text
-    #    (soft-wrapped continuation lines merge into the owning item's text).
-    tokens = []  # list of dicts: {indent, ordered, text, checked}
+    # 1. Collect flat tokens. Item tokens carry their indent, marker kind, and
+    #    joined text (soft-wrapped continuation lines merge into the owning
+    #    item's text). Paragraph tokens ("para": True) are continuation
+    #    paragraphs that start after a blank line.
+    tokens = []  # dicts: {indent, ordered, text, checked} or {indent, para, text}
     top_ordered = _list_marker(lines[i])[1]
+    after_blank = False
 
     def _append_continuation(tok, raw):
         # Soft wrap joins with a space (so inline emphasis spanning the wrap still
@@ -869,24 +887,37 @@ def _parse_list(lines: list, i: int):
                     "checked": checked,
                 }
             )
+            after_blank = False
             i += 1
             continue
 
         stripped = lines[i].strip()
         if stripped == "":
-            # A blank line is tolerated only if another item follows (loose list);
-            # otherwise it ends the region.
+            # A blank line is tolerated if another item follows (loose list) or
+            # an indented line follows (a continuation paragraph); otherwise it
+            # ends the region.
             peek = i + 1
             while peek < len(lines) and lines[peek].strip() == "":
                 peek += 1
-            if peek < len(lines) and _list_marker(lines[peek]) is not None:
+            if peek < len(lines) and (
+                _list_marker(lines[peek]) is not None
+                or (tokens and lines[peek][:1] in (" ", "\t"))
+            ):
                 i = peek
+                after_blank = True
                 continue
             break
 
-        # Indented non-item line → continuation of the most recent item.
-        if tokens and (len(lines[i]) - len(lines[i].lstrip())) >= 1:
-            _append_continuation(tokens[-1], lines[i])
+        line_indent = len(lines[i]) - len(lines[i].lstrip())
+        if tokens and line_indent >= 1:
+            if after_blank:
+                # Indented line after a blank → a new continuation paragraph.
+                tokens.append({"indent": line_indent, "para": True, "text": stripped})
+                after_blank = False
+            else:
+                # Indented line with no blank before it → soft wrap of the most
+                # recent item or continuation paragraph.
+                _append_continuation(tokens[-1], lines[i])
             i += 1
             continue
 
@@ -896,9 +927,22 @@ def _parse_list(lines: list, i: int):
     # 2. Build the nested tree via an indent stack. Each stack frame tracks the
     #    indent column that opened a level and the node list at that level.
     root = []
-    # stack entries: (indent_col, children_list_to_append_into)
-    stack = [(-1, root)]
+    # stack entries: (indent_col, children_list_to_append_into, owning_node)
+    stack = [(-1, root, None)]
     for tok in tokens:
+        if tok.get("para"):
+            # Attach to the nearest item whose marker indent is less than the
+            # paragraph's indent. A paragraph indented no deeper than the
+            # top-level marker still belongs to the last top-level item.
+            while len(stack) > 2 and tok["indent"] <= stack[-1][0]:
+                stack.pop()
+            owner = stack[-1][2]
+            if owner is None:
+                continue  # no item to attach to (cannot happen in practice)
+            owner.setdefault("paragraphs", []).append(
+                {"text": tok["text"], "after_children": len(owner["children"])}
+            )
+            continue
         node = {
             "text": tok["text"],
             "ordered": tok["ordered"],
@@ -910,7 +954,7 @@ def _parse_list(lines: list, i: int):
             stack.pop()
         stack[-1][1].append(node)
         # This node opens a new potential nesting level for deeper items.
-        stack.append((tok["indent"], node["children"]))
+        stack.append((tok["indent"], node["children"], node))
 
     # 3. Backward-compat mirror: direct unordered children's texts as sub_items.
     def _add_sub_items(nodes):
@@ -3187,6 +3231,36 @@ def _add_heading(
     return p
 
 
+def _list_level_indent_twips(doc, abstract_num_id, ilvl):
+    """Return ``(left, hanging)`` twips for one level of an abstractNum.
+
+    Falls back to a 0.25" step per level with a 360-twip hanging indent when
+    the level or its ``w:ind`` is missing.
+    """
+    fallback = (360 * (ilvl + 1), 360)
+    numbering_elm = _get_numbering_element(doc)
+    for abn in numbering_elm.findall(qn("w:abstractNum")):
+        if abn.get(qn("w:abstractNumId")) != str(abstract_num_id):
+            continue
+        for lvl in abn.findall(qn("w:lvl")):
+            if lvl.get(qn("w:ilvl")) != str(ilvl):
+                continue
+            ind = lvl.find(qn("w:pPr") + "/" + qn("w:ind"))
+            if ind is None:
+                return fallback
+            left = int(ind.get(qn("w:left"), fallback[0]))
+            hanging = int(ind.get(qn("w:hanging"), 0))
+            return left, hanging
+    return fallback
+
+
+def _set_paragraph_indent(paragraph, left_twips, hanging_twips=0):
+    """Set a paragraph's left indent, plus an optional hanging indent."""
+    pf = paragraph.paragraph_format
+    pf.left_indent = Twips(left_twips)
+    pf.first_line_indent = Twips(-hanging_twips) if hanging_twips else None
+
+
 def _render_list_block(
     doc,
     items,
@@ -3204,6 +3278,12 @@ def _render_list_block(
     ``ordered`` flag, so bullets, numbered items, and mixed nesting are handled by
     one recursive walk. One bullet numId and one ordered numId are allocated per
     top-level block (lazily) so numbering restarts for each new list.
+
+    Task items (``checked`` is not None) carry no list numbering, so Word shows
+    only the checkbox glyph and not a bullet as well. They get the bullet
+    level's indent with the glyph in the hanging position. Continuation
+    paragraphs (a node's ``paragraphs``) are unnumbered paragraphs indented to
+    the item's text, placed in source order among the node's children.
     """
     bullet_after = _coerce_number(
         sc.section("lists").get("bullet", {}).get("space_after_pt"),
@@ -3223,18 +3303,20 @@ def _render_list_block(
         for node in nodes:
             ordered = node.get("ordered", False) if isinstance(node, dict) else False
             checked = node.get("checked") if isinstance(node, dict) else None
-            key = "ordered" if ordered else "bullet"
-            if key not in num_ids:
-                abstract = numbered_abstract if ordered else bullet_abstract
-                num_ids[key] = _new_num_id(doc, abstract)
+            abstract = numbered_abstract if ordered else bullet_abstract
+            space_after = ordered_after if ordered else bullet_after
             p = doc.add_paragraph()
-            _apply_paragraph_format(
-                p, space_after_pt=ordered_after if ordered else bullet_after
-            )
-            _set_list_numbering(p, num_ids[key], ilvl=ilvl)
-            # Task items get a checkbox glyph prefix (☑ checked / ☐ unchecked).
+            _apply_paragraph_format(p, space_after_pt=space_after)
             if checked is not None:
-                p.add_run("\u2611 " if checked else "\u2610 ")
+                # Task item: checkbox glyph in the hanging position, no bullet.
+                left, hanging = _list_level_indent_twips(doc, abstract, ilvl)
+                _set_paragraph_indent(p, left, hanging)
+                p.add_run(("\u2611" if checked else "\u2610") + "\t")
+            else:
+                key = "ordered" if ordered else "bullet"
+                if key not in num_ids:
+                    num_ids[key] = _new_num_id(doc, abstract)
+                _set_list_numbering(p, num_ids[key], ilvl=ilvl)
             add_formatted_text(
                 p,
                 node["text"] if isinstance(node, dict) else node,
@@ -3243,9 +3325,31 @@ def _render_list_block(
                 allow_remote_images=allow_remote_images,
                 link_ctx=link_ctx,
             )
-            children = node.get("children") if isinstance(node, dict) else None
-            if children:
-                _walk(children, depth + 1)
+            if not isinstance(node, dict):
+                continue
+            children = node.get("children") or []
+            paras = node.get("paragraphs") or []
+            # Interleave children and continuation paragraphs in source order.
+            start = 0
+            for para in paras:
+                cut = min(para.get("after_children", len(children)), len(children))
+                if cut > start:
+                    _walk(children[start:cut], depth + 1)
+                    start = cut
+                cp = doc.add_paragraph()
+                _apply_paragraph_format(cp, space_after_pt=space_after)
+                left, _ = _list_level_indent_twips(doc, abstract, ilvl)
+                _set_paragraph_indent(cp, left)
+                add_formatted_text(
+                    cp,
+                    para["text"],
+                    anchors,
+                    base_dir=base_dir,
+                    allow_remote_images=allow_remote_images,
+                    link_ctx=link_ctx,
+                )
+            if start < len(children):
+                _walk(children[start:], depth + 1)
 
     _walk(items, 0)
 
@@ -3798,7 +3902,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="{ignore,note}",
         help=(
-            "How to handle HTML (<!-- -->) and Obsidian (%% %%) comments: "
+            # argparse treats % as a format character: %%%% renders as %%.
+            "How to handle HTML (<!-- -->) and Obsidian (%%%% %%%%) comments: "
             "omit them (ignore, default) or render them as notes (note)."
         ),
     )
