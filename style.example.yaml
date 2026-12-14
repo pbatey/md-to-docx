@@ -98,6 +98,20 @@ blockquote:
   bar_gap_pt: 12
   indent_in: 0.25
   space_after_pt: 4
+# How Markdown comments (<!-- ... --> and %% ... %%) are handled.
+#   ignore: remove comments from the output (default)
+#   note:   render each comment as a note paragraph styled by `comment` below
+# The --comments CLI option overrides this value.
+comments:
+  mode: ignore
+# Look of rendered comment notes (used only when mode is `note`).
+# Same layout as `blockquote`, with an orange bar to tell them apart.
+comment:
+  bar_color: E36C09
+  bar_width_pt: 2.25
+  bar_gap_pt: 12
+  indent_in: 0.25
+  space_after_pt: 4
 lists:
   bullet:
     glyphs:

@@ -46,6 +46,8 @@ from docx.shared import Inches, Pt, RGBColor
 # Units are explicit in key names: ``*_pt`` = points, ``*_in`` = inches. Colors
 # are 6-digit hex strings without a leading ``#``.
 # --------------------------------------------------------------------------- #
+COMMENT_MODES = ("ignore", "note")
+
 DEFAULT_STYLE = {
     # Global document-default font. Written to docDefaults/rPrDefault so every
     # style and run that does not set its own font inherits it. ``null`` here is
@@ -158,6 +160,14 @@ DEFAULT_STYLE = {
     },
     "blockquote": {
         "bar_color": "365F91",  # same blue as Heading 1
+        "bar_width_pt": 2.25,
+        "bar_gap_pt": 12,
+        "indent_in": 0.25,
+        "space_after_pt": 4,
+    },
+    "comments": {"mode": "ignore"},  # one of COMMENT_MODES
+    "comment": {
+        "bar_color": "E36C09",  # orange; Blockquote stays blue
         "bar_width_pt": 2.25,
         "bar_gap_pt": 12,
         "indent_in": 0.25,
@@ -289,8 +299,34 @@ def load_style(path=None) -> dict:
     if not isinstance(loaded, dict):
         raise StyleError(f"style config must be a mapping, got {type(loaded).__name__}")
 
+    if "comments" in loaded:
+        valid = ", ".join(repr(m) for m in COMMENT_MODES)
+        comments_cfg = loaded["comments"]
+        if not isinstance(comments_cfg, dict):
+            raise StyleError(
+                f"comments must be a mapping with a 'mode' key "
+                f"(comments.mode: one of {valid}), got {type(comments_cfg).__name__}"
+            )
+        if "mode" in comments_cfg and (
+            not isinstance(comments_cfg["mode"], str)
+            or comments_cfg["mode"] not in COMMENT_MODES
+        ):
+            raise StyleError(
+                f"invalid comments.mode {comments_cfg['mode']!r}: must be one of {valid}"
+            )
+
     loaded = _normalize_heading_keys(loaded)
     return _deep_merge(DEFAULT_STYLE, loaded)
+
+
+def resolve_comments_mode(cli_value: "str | None", style: dict) -> str:
+    """Return ``cli_value`` if given, else ``style['comments']['mode']``, else 'ignore'."""
+    if cli_value is not None:
+        return cli_value
+    comments = style.get("comments") if isinstance(style, dict) else None
+    if isinstance(comments, dict) and comments.get("mode") is not None:
+        return comments["mode"]
+    return "ignore"
 
 
 def dump_default_style() -> str:
@@ -888,9 +924,235 @@ def _parse_list(lines: list, i: int):
     return {"type": block_type, "items": root}, i
 
 
-def parse_markdown(text: str) -> list:
-    """Parse markdown into a list of blocks with type and content."""
+@dataclass(frozen=True)
+class Comment:
+    kind: str  # "html" | "obsidian"
+    body: str  # delimiters removed, stripped
+    start: int  # offset of the opening delimiter
+    end: int  # offset just past the closing delimiter (len(text) if unclosed)
+    block: bool  # True for a Block_Comment
+    closed: bool  # False when no closing delimiter was found
+
+
+_COMMENT_DELIMS = {"html": ("<!--", "-->"), "obsidian": ("%%", "%%")}
+
+
+def find_comments(text: str) -> list:
+    """Return the HTML (``<!-- -->``) and Obsidian (``%% %%``) comments in text.
+
+    Frontmatter, fenced code blocks and inline code spans are skipped.
+    Comments do not nest; an unclosed comment runs to the end of the text.
+    """
+    comments: list = []
+    n = len(text)
+    i = 0
+
+    # Skip YAML frontmatter, using the same rule as parse_markdown.
+    first_nl = text.find("\n")
+    first = text if first_nl < 0 else text[:first_nl]
+    if first.strip() == "---":
+        pos = first_nl + 1 if first_nl >= 0 else n
+        while pos < n:
+            nl = text.find("\n", pos)
+            line_end = n if nl < 0 else nl
+            if text[pos:line_end].strip() == "---":
+                pos = line_end
+                break
+            pos = line_end + 1
+        i = min(pos + 1, n) if pos < n else n
+
+    while i < n:
+        at_line_start = i == 0 or text[i - 1] == "\n"
+
+        # Fenced code block: copy through the closing fence untouched.
+        # As in CommonMark, an opener whose info string contains a backtick
+        # (e.g. ```x```) is an inline code span, not a fence.
+        opener_end = text.find("\n", i)
+        opener_line = text[i : n if opener_end < 0 else opener_end]
+        if (
+            at_line_start
+            and text.startswith("```", i)
+            and "`" not in opener_line.lstrip("`")
+        ):
+            nl = opener_end
+            while nl >= 0:
+                ls = nl + 1
+                if text.startswith("```", ls):
+                    nl = text.find("\n", ls)
+                    break
+                nl = text.find("\n", ls)
+            i = n if nl < 0 else nl + 1
+            continue
+
+        ch = text[i]
+
+        # Inline code span: N backticks ... next run of exactly N backticks.
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            run = j - i
+            m = re.search(r"\n[ \t]*\n", text[j:])
+            limit = n if m is None else j + m.start()
+            k = j
+            close = -1
+            while k < limit:
+                if text[k] == "`":
+                    e = k
+                    while e < limit and text[e] == "`":
+                        e += 1
+                    if e - k == run:
+                        close = e
+                        break
+                    k = e
+                else:
+                    k += 1
+            i = close if close >= 0 else j
+            continue
+
+        kind = None
+        if text.startswith("<!--", i):
+            kind = "html"
+        elif text.startswith("%%", i):
+            kind = "obsidian"
+        if kind is None:
+            i += 1
+            continue
+
+        opener, closer = _COMMENT_DELIMS[kind]
+        body_start = i + len(opener)
+        c = text.find(closer, body_start)
+        closed = c >= 0
+        body_end = c if closed else n
+        end = c + len(closer) if closed else n
+
+        ls = text.rfind("\n", 0, i) + 1
+        before_ok = text[ls:i].strip(" \t") == ""
+        nl = text.find("\n", end)
+        after = text[end : n if nl < 0 else nl]
+        after_ok = after.strip(" \t") == ""
+        comments.append(
+            Comment(
+                kind=kind,
+                body=text[body_start:body_end].strip(),
+                start=i,
+                end=end,
+                block=before_ok and after_ok,
+                closed=closed,
+            )
+        )
+        i = end
+
+    return comments
+
+
+def _replace_comments(text: str, mode: str) -> tuple:
+    """Remove comments (``ignore``) or swap them for placeholders (``note``).
+
+    Returns ``(new_text, bodies)``. In ``note`` mode each non-empty comment body
+    is appended to ``bodies`` and referenced by a ``\\x02C<n>\\x03`` line.
+    """
+    note = mode == "note"
+    if note:
+        text = text.replace("\x02", "").replace("\x03", "")
+    bodies: list = []
+
+    def placeholder(body: str) -> str:
+        bodies.append(body)
+        return f"\x02C{len(bodies) - 1}\x03"
+
+    out: list = []
+    out_len = 0
+    pos = 0
+    inline_marks: list = []  # (offset in joined output, body)
+    n = len(text)
+    for c in find_comments(text):
+        if c.block:
+            ls = text.rfind("\n", 0, c.start) + 1
+            nl = text.find("\n", c.end)
+            le = n if nl < 0 else nl
+            piece = text[pos:ls]
+            out.append(piece)
+            out_len += len(piece)
+            repl = f"\n{placeholder(c.body)}\n" if note and c.body else ""
+            out.append(repl)
+            out_len += len(repl)
+            pos = le
+        else:
+            piece = text[pos : c.start]
+            out.append(piece)
+            out_len += len(piece)
+            inline_marks.append((out_len, c.body))
+            pos = c.end
+    out.append(text[pos:])
+    result = "".join(out)
+
+    if not inline_marks:
+        return result, bodies
+
+    edits: dict = {}  # (start, end) -> replacement
+    drops: set = set()
+    inserts: dict = {}  # position -> list of placeholder lines
+    for off, body in inline_marks:
+        ls = result.rfind("\n", 0, off) + 1
+        nl = result.find("\n", off)
+        le = len(result) if nl < 0 else nl
+        own_blank = result[ls:le].strip() == ""
+        if own_blank and ls not in drops:
+            drops.add(ls)
+            if le < len(result):
+                edits[(ls, le + 1)] = ""
+            elif ls > 0:
+                edits[(ls - 1, le)] = ""
+            else:
+                edits[(ls, le)] = ""
+        if note and body:
+            if own_blank:
+                at = ls
+            else:
+                p = ls
+                while True:
+                    e = result.find("\n", p)
+                    if e < 0:
+                        at = len(result)
+                        break
+                    nxt = e + 1
+                    ne = result.find("\n", nxt)
+                    ne = len(result) if ne < 0 else ne
+                    if nxt >= len(result):
+                        at = len(result)
+                        break
+                    if result[nxt:ne].strip() == "":
+                        at = nxt
+                        break
+                    p = nxt
+            inserts.setdefault(at, []).append(placeholder(body))
+
+    for at, phs in inserts.items():
+        block = "".join(f"\n{ph}\n" for ph in phs)
+        if at == len(result) and not result.endswith("\n"):
+            block = "\n" + block
+        key = (at, at)
+        edits[key] = edits.get(key, "") + block
+
+    for (s, e), repl in sorted(edits.items(), reverse=True):
+        result = result[:s] + repl + result[e:]
+    return result, bodies
+
+
+def apply_comments(text: str, mode: str) -> str:
+    """Return ``text`` with comments removed (``ignore``) or noted (``note``)."""
+    return _replace_comments(text, mode)[0]
+
+
+def parse_markdown(text: str, comments: str = "ignore") -> list:
+    """Parse markdown into a list of blocks with type and content.
+
+    ``comments`` is ``"ignore"`` (drop comments) or ``"note"`` (emit
+    ``comment`` blocks).
+    """
     blocks = []
+    text, comment_bodies = _replace_comments(text, comments)
     lines = text.split("\n")
     i = 0
 
@@ -907,7 +1169,22 @@ def parse_markdown(text: str) -> list:
         # Heading (ATX, levels 1-6). Level derives from the number of leading
         # '#' so ##### / ###### work and ordering bugs can't creep in.
         heading_match = re.match(r"^(#{1,6})\s+(.*)$", line)
-        if heading_match:
+        placeholder_match = re.match(r"^\x02C(\d+)\x03$", line)
+        if placeholder_match and int(placeholder_match.group(1)) < len(comment_bodies):
+            body = comment_bodies[int(placeholder_match.group(1))]
+            paragraphs = []
+            current: list = []
+            for body_line in body.split("\n"):
+                if body_line.strip():
+                    current.append(body_line)
+                elif current:
+                    paragraphs.append("\n".join(current))
+                    current = []
+            if current:
+                paragraphs.append("\n".join(current))
+            blocks.append({"type": "comment", "paragraphs": paragraphs})
+
+        elif heading_match:
             level = len(heading_match.group(1))
             blocks.append({"type": f"h{level}", "text": heading_match.group(2).strip()})
 
@@ -1296,6 +1573,7 @@ STYLE_CODE = "MdCode"
 STYLE_CODE_TITLE = "MdCodeTitle"
 STYLE_CODE_CHAR = "MdCodeChar"
 STYLE_HYPERLINK = "Hyperlink"
+STYLE_COMMENT = "MdComment"
 
 # Human-friendly display names shown in Word's style gallery. The styleId (the
 # constants above) stays stable so paragraph references don't break; only the
@@ -1306,6 +1584,7 @@ STYLE_DISPLAY_NAMES = {
     STYLE_CODE: "Code Block",
     STYLE_CODE_TITLE: "Code Block Title",
     STYLE_CODE_CHAR: "Inline Code",
+    STYLE_COMMENT: "Comment Note",
 }
 
 
@@ -1344,6 +1623,7 @@ _GALLERY_KEEP_IDS = frozenset(
         STYLE_CODE,
         STYLE_CODE_TITLE,
         STYLE_CODE_CHAR,
+        STYLE_COMMENT,
     }
 )
 
@@ -1548,11 +1828,51 @@ def _define_char_style(
     return style
 
 
-def _build_styles(doc, sc: "StyleConfig"):
+def _define_bar_paragraph_style(doc, style_id, display_name, sc, section, default_bar):
+    """Define an indented paragraph style with a left bar, read from ``section``.
+
+    The bar lives in the style's pPr (not per paragraph) so editing the one
+    style restyles every paragraph that uses it. ``default_bar`` is the bar
+    color used when the section sets none.
+    """
+    style = _define_paragraph_style(
+        doc,
+        style_id,
+        display_name=display_name,
+        space_after_pt=sc.num(section, "space_after_pt", 4),
+        left_indent_in=sc.num(section, "indent_in", 0.25),
+    )
+    pPr = style.element.get_or_add_pPr()
+    existing_bdr = pPr.find(qn("w:pBdr"))
+    if existing_bdr is not None:
+        pPr.remove(existing_bdr)
+    pBdr = _build_blockquote_pBdr(
+        color=sc.text(section, "bar_color", default_bar),
+        width_pt=sc.num(section, "bar_width_pt", 2.25),
+        gap_pt=sc.num(section, "bar_gap_pt", 12),
+    )
+    # w:pBdr must precede w:shd/w:spacing/w:ind in pPr (schema order); insert it
+    # before whichever of those exists, else append.
+    following = None
+    for tag in ("w:shd", "w:spacing", "w:ind"):
+        following = pPr.find(qn(tag))
+        if following is not None:
+            break
+    if following is not None:
+        following.addprevious(pBdr)
+    else:
+        pPr.append(pBdr)
+    # Surface it in Word's Styles gallery / pane (priority just after headings).
+    _mark_style_visible(style, priority=20)
+    return style
+
+
+def _build_styles(doc, sc: "StyleConfig", with_comment_style: bool = False):
     """Generate the document default font + all named styles from config.
 
     Runs once at the start of ``build_docx`` before any content is added, so
-    every paragraph/run can reference a style by name.
+    every paragraph/run can reference a style by name. The ``MdComment`` style
+    is defined only when ``with_comment_style`` is true.
     """
     # 1. Document default font: everything inherits this unless overridden.
     _set_default_font(doc, sc.top("font", "Aptos"))
@@ -1611,35 +1931,26 @@ def _build_styles(doc, sc: "StyleConfig"):
     #    the bar into the style's pPr — rather than stamping it on each
     #    paragraph — makes the whole blockquote look editable in Word by editing
     #    the one style.
-    quote_style = _define_paragraph_style(
+    _define_bar_paragraph_style(
         doc,
         STYLE_QUOTE,
-        display_name=STYLE_DISPLAY_NAMES[STYLE_QUOTE],
-        space_after_pt=sc.num("blockquote", "space_after_pt", 4),
-        left_indent_in=sc.num("blockquote", "indent_in", 0.25),
+        STYLE_DISPLAY_NAMES[STYLE_QUOTE],
+        sc,
+        "blockquote",
+        "999999",
     )
-    quote_pPr = quote_style.element.get_or_add_pPr()
-    existing_bdr = quote_pPr.find(qn("w:pBdr"))
-    if existing_bdr is not None:
-        quote_pPr.remove(existing_bdr)
-    quote_pBdr = _build_blockquote_pBdr(
-        color=sc.text("blockquote", "bar_color", "999999"),
-        width_pt=sc.num("blockquote", "bar_width_pt", 2.25),
-        gap_pt=sc.num("blockquote", "bar_gap_pt", 12),
-    )
-    # w:pBdr must precede w:shd/w:spacing/w:ind in pPr (schema order); insert it
-    # before whichever of those exists, else append.
-    following = None
-    for tag in ("w:shd", "w:spacing", "w:ind"):
-        following = quote_pPr.find(qn(tag))
-        if following is not None:
-            break
-    if following is not None:
-        following.addprevious(quote_pBdr)
-    else:
-        quote_pPr.append(quote_pBdr)
-    # Surface it in Word's Styles gallery / pane (priority just after headings).
-    _mark_style_visible(quote_style, priority=20)
+
+    # 4b. Comment note style (same geometry as blockquote, orange bar), only
+    #     when the document actually contains comment blocks.
+    if with_comment_style:
+        _define_bar_paragraph_style(
+            doc,
+            STYLE_COMMENT,
+            STYLE_DISPLAY_NAMES[STYLE_COMMENT],
+            sc,
+            "comment",
+            "E36C09",
+        )
 
     # 5. Code-block paragraph style. The shaded box (four-sided border + fill)
     #    lives IN the style's pPr so it's editable in Word.
@@ -2976,7 +3287,11 @@ def build_docx(
     # Start from a blank document, generate named styles, then add content.
     doc = Document()
     _apply_page_setup(doc, sc)
-    _build_styles(doc, sc)
+    _build_styles(
+        doc,
+        sc,
+        with_comment_style=any(b.get("type") == "comment" for b in blocks),
+    )
 
     # Build the heading anchor map (also tags each heading block with a
     # "_bookmark" name) so TOC links can resolve to real internal hyperlinks.
@@ -3081,6 +3396,17 @@ def build_docx(
             # Emit any remaining lines
             if current_para_lines:
                 _emit_quote(current_para_lines)
+
+        elif block["type"] == "comment":
+            # Comment note — one MdComment paragraph per block paragraph. Text is
+            # added as plain runs (no Markdown/link processing); newlines become
+            # line breaks.
+            for para_text in block["paragraphs"]:
+                p = doc.add_paragraph(style=STYLE_DISPLAY_NAMES[STYLE_COMMENT])
+                for line_idx, comment_line in enumerate(para_text.split("\n")):
+                    if line_idx > 0:
+                        p.add_run().add_break()
+                    p.add_run(comment_line)
 
         elif block["type"] == "code_block":
             # The shaded box + spacing come from the Code Block paragraph style.
@@ -3466,6 +3792,16 @@ def build_parser() -> argparse.ArgumentParser:
             "view URL and append ?web=1 to generated links."
         ),
     )
+    parser.add_argument(
+        "--comments",
+        choices=COMMENT_MODES,
+        default=None,
+        metavar="{ignore,note}",
+        help=(
+            "How to handle HTML (<!-- -->) and Obsidian (%% %%) comments: "
+            "omit them (ignore, default) or render them as notes (note)."
+        ),
+    )
     return parser
 
 
@@ -3647,7 +3983,8 @@ def convert_file(
         style = load_style(opts.style_path)
 
     text = Path(input_path).read_text(encoding="utf-8")
-    blocks = parse_markdown(text)
+    mode = resolve_comments_mode(getattr(opts, "comments", None), style)
+    blocks = parse_markdown(text, comments=mode)
 
     # Derive document metadata from the content/environment rather than
     # hard-coding it: title from the first level-1 heading (else the filename),

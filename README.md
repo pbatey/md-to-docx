@@ -31,6 +31,8 @@ normal Word document.
 - Links: inline `[text](url)`, internal anchors `[text](#heading)`, Obsidian
   `[[#Heading]]` wiki-links, bare URLs, and `<https://...>` autolinks
 - Clickable internal table-of-contents links via heading bookmarks
+- Comments: HTML `<!-- ... -->` and Obsidian `%% ... %%`, omitted by default
+  (see [Comments](#comments))
 
 Not supported: reference-style links, footnotes, setext headings, indented code
 blocks, raw HTML, nested blockquotes, and pipe-less tables.
@@ -65,6 +67,7 @@ md-to-docx [-h] [--version] [--fetch-remote-images]
            [--style config.yaml] [--dump-config]
            [--no-sibling-links] [--link-base-url URL]
            [--sharepoint | --sp]
+           [--comments {ignore,note}]
            [-r] [-o DIR]
            input output.docx
 ```
@@ -83,6 +86,7 @@ conversion. `output.docx` is required unless you pass `-o`/`--outdir` or `-r`;
 | `--no-sibling-links` | Disable link rewriting and restore the output from before this feature. |
 | `--link-base-url URL` | Write links to other documents as absolute URLs under this `http(s)` folder URL. |
 | `--sharepoint`, `--sp` | Append `?web=1` to absolute links so SharePoint opens them in Word for the web. Requires `--link-base-url`. |
+| `--comments {ignore,note}` | Omit comments from the output (`ignore`, the default) or render them as notes (`note`). Overrides `comments.mode` in the style config. |
 | `-r`, `--recursive` | Convert every Markdown file under the input directory. |
 | `-o DIR`, `--outdir DIR` | Write output under `DIR`, mirroring the source layout. |
 
@@ -210,8 +214,8 @@ md-to-docx -r docs/ --outdir out/    # writes out/<same relative path>.docx
   file. Two files in one directory with the same stem (`a.md` and `a.markdown`)
   are reported as an error and neither is converted.
 - An empty tree prints a warning and exits 0.
-- `--style`, `--fetch-remote-images`, `--no-sibling-links`, and
-  `--link-base-url` apply to every file.
+- `--style`, `--fetch-remote-images`, `--no-sibling-links`,
+  `--link-base-url`, and `--comments` apply to every file.
 
 SharePoint workflow: convert the tree, upload `out/` to the library folder, and
 open the documents from there.
@@ -223,6 +227,46 @@ md-to-docx -r docs/ --outdir out/ --link-base-url https://.../docs/
 Here `https://.../docs/` is the URL of the SharePoint folder where you upload
 the contents of `out/`. Use the base URL form only for browser viewing; for
 local or synced folders, omit `--link-base-url` and keep the relative links.
+
+### Comments
+
+Two comment syntaxes are recognized, and a comment may span several lines:
+
+```markdown
+<!-- an HTML comment -->
+%% an Obsidian comment %%
+```
+
+By default (`ignore`) comments are left out of the `.docx` entirely. A line
+that held only a comment leaves no empty paragraph behind. Pass
+`--comments note` to render each comment as a note paragraph instead:
+
+```sh
+md-to-docx --comments note input.md output.docx
+```
+
+- A comment on its own line becomes a note at that position. A comment inside
+  a paragraph is removed from the text, and its note follows that paragraph.
+- Note text is plain: Markdown and links inside a comment are not interpreted.
+  Blank lines in a comment start new note paragraphs, and an empty comment
+  produces no note.
+- Notes use the `Comment Note` paragraph style, which looks like a blockquote
+  with an orange bar. The style is added only to documents that contain a note,
+  and you can restyle it in Word or with the `comment` YAML keys.
+- Comment markers inside inline code spans and fenced code blocks are literal
+  text, not comments.
+- A comment with no closing marker runs to the end of the file.
+
+To choose the mode without a flag, set it in the style config:
+
+```yaml
+comments:
+  mode: note
+```
+
+The `--comments` option takes precedence over `comments.mode`; if neither is
+given, the mode is `ignore`. A `comments.mode` other than `ignore` or `note`
+is an error, and the command exits before converting anything.
 
 ### Remote images
 
@@ -297,6 +341,12 @@ md-to-docx --dump-config > style.yaml
 - `blockquote` — `bar_color`, `bar_width_pt`, `bar_gap_pt`, `indent_in`,
   `space_after_pt`. Maps to the `MdQuote` paragraph style (the left bar is
   direct formatting on top of the style).
+- `comments` — `mode` (`ignore` | `note`, default `ignore`). Sets how comments
+  are handled when `--comments` is not given. See [Comments](#comments).
+- `comment` — the look of a note in `note` mode: `bar_color` (default
+  `"E36C09"`), `bar_width_pt`, `bar_gap_pt`, `indent_in`, `space_after_pt`.
+  Same keys as `blockquote`, but with an orange bar. Maps to the `MdComment`
+  paragraph style (shown as "Comment Note" in Word).
 - `lists` — `bullet` (`glyphs`, `indent_in`, `space_after_pt`) and `ordered`
   (`indent_in`, `space_after_pt`, `restart_each_block`).
 - `table` — `border` (`style`, `width_pt`, `color`, `edges`), `header` (`bold`,
@@ -326,7 +376,7 @@ uv run md_to_docx.py --style style.yaml input.md output.docx
 
 The same options apply as the installed command (`--help`, `--version`,
 `--fetch-remote-images`, `--style`, `--dump-config`, `--no-sibling-links`,
-`--link-base-url`, `-r`/`--recursive`, `-o`/`--outdir`). No template or other files
+`--link-base-url`, `--comments`, `-r`/`--recursive`, `-o`/`--outdir`). No template or other files
 are needed — the default styling is baked into the script.
 
 ## Development
